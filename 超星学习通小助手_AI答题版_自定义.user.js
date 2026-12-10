@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         【AI版】超星学习通小助手
 // @namespace    com.viz.xxt-ai
-// @version      3.6.3
+// @version      3.6.4
 // @description  支持超星视频、文档、章节测试与掉线自动登录；题库优先，未命中时调用豆包 AI 作答。
 // @author       Viz
 // @run-at       document-end
@@ -34,14 +34,19 @@
 // ==/UserScript==
 (() => {
     // AI 兜底配置：题库未找到答案时才会调用。
+    const AI_ENABLED_KEY = 'doubao_ai_enabled';
+    const AI_URL_KEY = 'doubao_api_url';
+    const AI_API_KEY_KEY = 'doubao_api_key';
     const AI_CONFIG = {
-        enabled: true,
+        enabled: GM_getValue(AI_ENABLED_KEY, 'unset') !== 'no',
         // 首次使用时输入，配置只保存在本机 Tampermonkey 中。
-        apiUrl: GM_getValue('doubao_api_url', ''),
-        apiKey: GM_getValue('doubao_api_key', ''),
+        apiUrl: GM_getValue(AI_URL_KEY, ''),
+        apiKey: GM_getValue(AI_API_KEY_KEY, ''),
         model: 'doubao-seed-character-260628',
         timeout: 30000
     };
+    let aiPreferencePromise = null;
+    let aiConfigurationPromise = null;
 
     const getLocalSetting = (storageKey, promptText) => {
         let value = GM_getValue(storageKey, '');
@@ -50,6 +55,221 @@
         value = String(value).trim();
         if (value) GM_setValue(storageKey, value);
         return value;
+    };
+
+    const normalizeAPIUrl = (value) => String(value || '')
+        .trim()
+        .replace(/^['"`]+|['"`]+$/g, '')
+        .replace(/\s+/g, '');
+
+    const normalizeAPIKey = (value) => {
+        const normalized = String(value || '')
+            .trim()
+            .replace(/^['"`]+|['"`]+$/g, '')
+            .replace(/^Authorization\s*:\s*/i, '')
+            .replace(/^Bearer\s+/i, '')
+            .trim();
+        return normalized.replace(/^['"`]+|['"`]+$/g, '').trim();
+    };
+
+    const openAIConfigDialog = (initialUrl = '', hasStoredKey = false) => new Promise((resolve) => {
+        if (document.getElementById('viz-ai-config-dialog')) return;
+
+        const style = document.createElement('style');
+        style.textContent = `
+            #viz-ai-config-dialog {
+                position: fixed;
+                inset: 0;
+                z-index: 2147483647;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 18px;
+                background: rgba(4, 12, 20, 0.62);
+                font: 14px/1.6 "Microsoft YaHei", "Segoe UI", sans-serif;
+            }
+            #viz-ai-config-dialog * { box-sizing: border-box; }
+            #viz-ai-config-dialog .viz-ai-card {
+                width: min(560px, 100%);
+                padding: 24px;
+                border: 1px solid rgba(121, 169, 194, 0.24);
+                border-radius: 16px;
+                background: #101c2b;
+                color: #eef5f8;
+                box-shadow: 0 24px 80px rgba(0, 0, 0, 0.46);
+            }
+            #viz-ai-config-dialog h2 { margin: 0 0 6px; font-size: 21px; color: #fff; }
+            #viz-ai-config-dialog .viz-ai-desc { margin: 0 0 18px; color: #9fb5c4; }
+            #viz-ai-config-dialog label { display: block; margin: 14px 0 6px; color: #d8e7ed; font-weight: 700; }
+            #viz-ai-config-dialog input {
+                width: 100%;
+                height: 42px;
+                padding: 8px 11px;
+                border: 1px solid rgba(149, 185, 205, 0.28);
+                border-radius: 9px;
+                outline: none;
+                background: #071421;
+                color: #f0f7fa;
+                font: 14px "Cascadia Code", Consolas, monospace;
+            }
+            #viz-ai-config-dialog input:focus { border-color: #63d7c1; box-shadow: 0 0 0 3px rgba(99, 215, 193, 0.12); }
+            #viz-ai-config-dialog .viz-ai-help { margin-top: 7px; color: #829daf; font-size: 12px; }
+            #viz-ai-config-dialog .viz-ai-error {
+                display: none;
+                margin-top: 13px;
+                padding: 9px 11px;
+                border-radius: 8px;
+                background: rgba(214, 84, 84, 0.14);
+                color: #ffb6b6;
+            }
+            #viz-ai-config-dialog .viz-ai-actions {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 10px;
+                margin-top: 20px;
+            }
+            #viz-ai-config-dialog button {
+                min-height: 40px;
+                padding: 8px 15px;
+                border-radius: 9px;
+                border: 1px solid rgba(142, 181, 202, 0.25);
+                background: rgba(255, 255, 255, 0.06);
+                color: #dceaf0;
+                font-weight: 700;
+                cursor: pointer;
+            }
+            #viz-ai-config-dialog .viz-ai-save { border-color: #4ecdb6; background: #35bda5; color: #061611; }
+            #viz-ai-config-dialog .viz-ai-disabled { margin-left: auto; }
+        `;
+        document.head.appendChild(style);
+
+        const dialog = document.createElement('div');
+        dialog.id = 'viz-ai-config-dialog';
+        dialog.innerHTML = `
+            <div class="viz-ai-card" role="dialog" aria-modal="true" aria-label="AI 设置">
+                <h2>接入自己的 AI</h2>
+                <p class="viz-ai-desc">题库未命中时才会调用。也可以不接入，继续只使用题库。</p>
+                <label for="viz-ai-url">1. API 接口完整地址</label>
+                <input id="viz-ai-url" type="text" autocomplete="off" spellcheck="false">
+                <div class="viz-ai-help">这里填写以 https:// 开头的完整 Chat Completions 地址。</div>
+                <label for="viz-ai-key">2. API Key</label>
+                <input id="viz-ai-key" type="password" autocomplete="new-password" spellcheck="false">
+                <div class="viz-ai-help">这里只填写 API Key，不要填写上面的 API 地址。</div>
+                <div class="viz-ai-error" id="viz-ai-error"></div>
+                <div class="viz-ai-actions">
+                    <button type="button" class="viz-ai-save">保存并启用 AI</button>
+                    <button type="button" class="viz-ai-disabled">仅使用题库</button>
+                    <button type="button" class="viz-ai-cancel">取消</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(dialog);
+
+        const urlInput = dialog.querySelector('#viz-ai-url');
+        const keyInput = dialog.querySelector('#viz-ai-key');
+        const errorElement = dialog.querySelector('#viz-ai-error');
+        urlInput.value = normalizeAPIUrl(initialUrl);
+        keyInput.placeholder = hasStoredKey ? '已保存；留空表示保持原 Key' : '请粘贴 API Key';
+
+        const close = (result) => {
+            dialog.remove();
+            style.remove();
+            resolve(result);
+        };
+        const showError = (message) => {
+            errorElement.textContent = message;
+            errorElement.style.display = 'block';
+        };
+
+        dialog.querySelector('.viz-ai-save').addEventListener('click', () => {
+            const apiUrl = normalizeAPIUrl(urlInput.value);
+            const enteredKey = normalizeAPIKey(keyInput.value);
+            const apiKey = enteredKey || normalizeAPIKey(GM_getValue(AI_API_KEY_KEY, ''));
+            if (!apiUrl) {
+                showError('请填写 API 接口完整地址。');
+                urlInput.focus();
+                return;
+            }
+            if (!/^https?:\/\//i.test(apiUrl)) {
+                showError('API 地址格式不正确，必须以 http:// 或 https:// 开头。');
+                urlInput.focus();
+                return;
+            }
+            if (!apiKey) {
+                showError('请填写 API Key。');
+                keyInput.focus();
+                return;
+            }
+            if (/^https?:\/\//i.test(apiKey)) {
+                showError('API Key 位置填写成了 API 地址。请在第二个输入框填写 Key。');
+                keyInput.focus();
+                return;
+            }
+            close({ action: 'save', apiUrl, apiKey });
+        });
+        dialog.querySelector('.viz-ai-disabled').addEventListener('click', () => {
+            close({ action: 'disable' });
+        });
+        dialog.querySelector('.viz-ai-cancel').addEventListener('click', () => {
+            close({ action: 'cancel' });
+        });
+    });
+
+    const getAIConfiguration = () => {
+        if (aiConfigurationPromise) return aiConfigurationPromise;
+        aiConfigurationPromise = (async () => {
+            let apiUrl = normalizeAPIUrl(GM_getValue(AI_URL_KEY, ''));
+            let apiKey = normalizeAPIKey(GM_getValue(AI_API_KEY_KEY, ''));
+            if (!apiUrl || !apiKey) {
+                const result = await openAIConfigDialog(apiUrl, Boolean(apiKey));
+                if (result.action === 'disable') {
+                    throw new Error('已选择仅使用题库');
+                }
+                if (result.action !== 'save') {
+                    throw new Error('AI 配置已取消，后续仅使用题库');
+                }
+                apiUrl = result.apiUrl;
+                apiKey = result.apiKey;
+            }
+
+            GM_setValue(AI_URL_KEY, apiUrl);
+            GM_setValue(AI_API_KEY_KEY, apiKey);
+            AI_CONFIG.apiUrl = apiUrl;
+            AI_CONFIG.apiKey = apiKey;
+            return { apiUrl, apiKey };
+        })().catch((error) => {
+            GM_setValue(AI_ENABLED_KEY, 'no');
+            AI_CONFIG.enabled = false;
+            throw error;
+        });
+        return aiConfigurationPromise;
+    };
+
+    const shouldUseAIOnce = () => {
+        if (!AI_CONFIG.enabled) return Promise.resolve(false);
+
+        const savedChoice = GM_getValue(AI_ENABLED_KEY, 'unset');
+        if (savedChoice === 'no') {
+            AI_CONFIG.enabled = false;
+            return Promise.resolve(false);
+        }
+        if (savedChoice === 'yes') {
+            return getAIConfiguration().then(() => true).catch(() => false);
+        }
+        if (aiPreferencePromise) return aiPreferencePromise;
+
+        aiPreferencePromise = getAIConfiguration().then(() => {
+            GM_setValue(AI_ENABLED_KEY, 'yes');
+            AI_CONFIG.enabled = true;
+            return true;
+        }).catch((error) => {
+            AI_CONFIG.enabled = false;
+            _w.top.unrivalWorkInfo = (error && error.message) || 'AI 配置未完成';
+            return false;
+        }).finally(() => {
+            aiPreferencePromise = null;
+        });
+        return aiPreferencePromise;
     };
 
     const cleanAIAnswer = (content) => {
@@ -68,19 +288,9 @@
             .trim();
     };
 
-    const requestAIAnswer = (question) => new Promise((resolve, reject) => {
-        const apiUrl = (AI_CONFIG.apiUrl || getLocalSetting(
-            'doubao_api_url',
-            '请输入豆包 API 接口完整地址。该配置仅保存在本机 Tampermonkey 中。'
-        )).replace(/\s+/g, '');
-        const apiKey = (AI_CONFIG.apiKey || getLocalSetting(
-            'doubao_api_key',
-            '请输入豆包 API Key。该配置仅保存在本机 Tampermonkey 中。'
-        )).trim();
-        if (!apiUrl || !apiKey) {
-            reject(new Error('未配置豆包 API 地址或 API Key'));
-            return;
-        }
+    const requestAIAnswer = async (question) => {
+        const { apiUrl, apiKey } = await getAIConfiguration();
+        return new Promise((resolve, reject) => {
         const optionText = Object.keys(question.options || {})
             .filter((key) => key !== 'length')
             .map((text) => `${question.options[text].value}. ${text}`)
@@ -123,6 +333,14 @@
                     const data = JSON.parse(res.responseText || '{}');
                     if (res.status < 200 || res.status >= 300) {
                         const message = data.error && (data.error.message || data.error.code);
+                        if (/api key format|invalid api key|authentication/i.test(String(message || ''))) {
+                            GM_setValue(AI_API_KEY_KEY, '');
+                            GM_setValue(AI_ENABLED_KEY, 'no');
+                            AI_CONFIG.apiKey = '';
+                            AI_CONFIG.enabled = false;
+                            aiConfigurationPromise = null;
+                            throw new Error('API Key 格式不正确，请点击“AI 设置”重新填写');
+                        }
                         throw new Error(message || `AI 接口返回 HTTP ${res.status}`);
                     }
                     const choice = data.choices && data.choices[0];
@@ -139,7 +357,8 @@
             onerror: () => reject(new Error('AI 接口连接失败')),
             ontimeout: () => reject(new Error('AI 接口请求超时'))
         });
-    });
+        });
+    };
 
     const normalizeAIChoiceAnswer = (question, answer) => {
         if (question.type === '判断题') {
@@ -391,7 +610,9 @@
 
                             <a id='autoDoWorkButton' class="btn btn-default">自动答题</a>&nbsp;|&nbsp;
                             <a id='autoSubmitButton' class="btn btn-default">自动提交</a>&nbsp;|&nbsp;
-                            <a id='autoSaveButton' class="btn btn-default">自动保存</a>
+                            <a id='autoSaveButton' class="btn btn-default">自动保存</a>&nbsp;|&nbsp;
+                            <a id='aiConfigButton' class="btn btn-default">AI 设置</a>
+                            <span id='aiConfigStatus' class="text-muted" style="margin-left: 8px;"></span>
 
                             <div  style=" margin-top: 10px;">
                                  <div style="padding: 0;font-size: 20px;float: left;">题库Token：</div>
@@ -409,7 +630,9 @@
                                         <li>优先查询原题库；</li>
                                         <li>题库未命中时，再调用你自己配置的 AI 模型；</li>
                                         <li>支持单选题、多选题、判断题、填空题和简答题；</li>
-                                        <li>API 地址、API Key、手机号和密码不会写入公开源码，首次使用时才在本机输入并保存在 Tampermonkey 中。</li>
+                                        <li>首次题库未命中时询问是否接入 AI；选择取消后只使用题库，不会在后续题目中重复弹窗。</li>
+                                        <li>也可以点击“AI 设置”随时启用、关闭或重新填写 AI 配置。</li>
+                                        <li>API 地址、API Key、手机号和密码不会写入公开源码，仅保存在本机 Tampermonkey 中。</li>
                                     </ul>
                                     <p>如果这个版本对你有帮助，欢迎给项目点一个 Star，或者分享给需要的同学。</p>
                                     <p>目前我还在兼顾学习、实习和项目维护，更新频率可能不会很快，但会尽量修复已知问题。</p>
@@ -515,6 +738,38 @@
                         }
                     });
                     _d.getElementById('unrivalRate').value = rate;
+                    const updateAIStatus = () => {
+                        const status = GM_getValue(AI_ENABLED_KEY, 'unset');
+                        const statusElement = _d.getElementById('aiConfigStatus');
+                        if (!statusElement) return;
+                        statusElement.textContent = status === 'yes'
+                            ? 'AI 已启用'
+                            : status === 'no' ? 'AI 未启用' : 'AI 未设置';
+                    };
+                    updateAIStatus();
+                    _d.getElementById('aiConfigButton').onclick = async function () {
+                        const currentUrl = normalizeAPIUrl(GM_getValue(AI_URL_KEY, ''));
+                        const currentKey = normalizeAPIKey(GM_getValue(AI_API_KEY_KEY, ''));
+                        const result = await openAIConfigDialog(currentUrl, Boolean(currentKey));
+                        aiPreferencePromise = null;
+                        aiConfigurationPromise = null;
+                        if (result.action === 'save') {
+                            GM_setValue(AI_URL_KEY, result.apiUrl);
+                            GM_setValue(AI_API_KEY_KEY, result.apiKey);
+                            GM_setValue(AI_ENABLED_KEY, 'yes');
+                            AI_CONFIG.apiUrl = result.apiUrl;
+                            AI_CONFIG.apiKey = result.apiKey;
+                            AI_CONFIG.enabled = true;
+                            logs.addLog('AI 配置已保存到本机 Tampermonkey', 'green');
+                        } else if (result.action === 'disable') {
+                            GM_setValue(AI_ENABLED_KEY, 'no');
+                            AI_CONFIG.enabled = false;
+                            logs.addLog('AI 答题已关闭，后续将仅使用题库', 'orange');
+                        } else {
+                            logs.addLog('已取消 AI 设置，当前状态保持不变', 'orange');
+                        }
+                        updateAIStatus();
+                    };
                     _d.getElementById('updateToken').onclick = function () {
                         var token = _d.getElementById('token').value;
                         if(token.length==16){
@@ -1596,28 +1851,39 @@
                     const useAI = () => {
                         if (!AI_CONFIG.enabled) return false;
                         busyThread += 1;
-                        _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：题库未命中，正在调用 AI';
-                        requestAIAnswer(quu).then((answer) => {
-                            if (quu['type'] === '填空题' || quu['type'] === '简答题') {
-                                if (fillOpenQuestion(quu, answer)) {
-                                    questionNum -= 1;
-                                    _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：AI 答案已填写';
-                                } else {
-                                    _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：AI 已作答，但未找到可填写的文本框';
-                                }
+                        _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：正在确认 AI 设置';
+                        shouldUseAIOnce().then((enabled) => {
+                            if (!enabled) {
                                 busyThread -= 1;
+                                _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：未启用 AI，仅使用题库';
                                 return;
                             }
-                            const normalizedAnswer = normalizeAIChoiceAnswer(quu, answer);
-                            ctOnload({
-                                responseText: JSON.stringify({
-                                    code: 0,
-                                    data: normalizedAnswer
-                                })
-                            }, quu);
+                            _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：题库未命中，正在调用 AI';
+                            requestAIAnswer(quu).then((answer) => {
+                                if (quu['type'] === '填空题' || quu['type'] === '简答题') {
+                                    if (fillOpenQuestion(quu, answer)) {
+                                        questionNum -= 1;
+                                        _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：AI 答案已填写';
+                                    } else {
+                                        _w.top.unrivalWorkInfo = '题目：' + quu['question'] + '：AI 已作答，但未找到可填写的文本框';
+                                    }
+                                    busyThread -= 1;
+                                    return;
+                                }
+                                const normalizedAnswer = normalizeAIChoiceAnswer(quu, answer);
+                                ctOnload({
+                                    responseText: JSON.stringify({
+                                        code: 0,
+                                        data: normalizedAnswer
+                                    })
+                                }, quu);
+                            }).catch((error) => {
+                                busyThread -= 1;
+                                _w.top.unrivalWorkInfo = 'AI 答题失败：' + (error && error.message || error);
+                            });
                         }).catch((error) => {
                             busyThread -= 1;
-                            _w.top.unrivalWorkInfo = 'AI 答题失败：' + (error && error.message || error);
+                            _w.top.unrivalWorkInfo = 'AI 配置失败：' + (error && error.message || error);
                         });
                         return true;
                     };

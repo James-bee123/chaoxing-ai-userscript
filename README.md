@@ -2,7 +2,7 @@
 
 这是一个基于 Tampermonkey 的超星页面辅助脚本。脚本保留原有视频、文档和章节测试处理逻辑，并增加了豆包 AI 兜底答题功能。
 
-当前版本：`3.6.3`
+当前版本：`3.6.4`
 
 ## 本次私有信息修改说明
 
@@ -47,7 +47,7 @@ Tampermonkey
 ```js
 // @namespace    com.viz.xxt-ai
 // @author       Viz
-// @version      3.6.3
+// @version      3.6.4
 // @storageName  viz_xxt_ai_361
 ```
 
@@ -144,17 +144,25 @@ AI 返回格式：
 
 ## AI 配置
 
-AI 配置不再硬编码在源码中。首次需要调用 AI 时，脚本会依次提示：
+AI 配置不再硬编码在源码中。首次需要调用 AI 时，脚本会显示同一个“接入自己的 AI”配置窗口，包括：
 
-1. 输入 AI 接口完整地址
-2. 输入 API Key
+1. `API 接口完整地址`输入框
+2. `API Key`输入框
+3. `保存并启用 AI`、`仅使用题库`和`取消`按钮
+
+两个字段会同时显示，避免把接口地址误填到 Key 输入框。如果字段错误，提示会留在当前窗口内，不会关闭后重新弹窗。
 
 配置保存到 Tampermonkey 本地存储：
 
 ```text
+doubao_ai_enabled
 doubao_api_url
 doubao_api_key
 ```
+
+如果选择“不接入 AI”，配置状态会保存为关闭，后续题目不会再重复弹出提示，脚本仍然可以只使用原题库。页面“任务配置”区域提供“AI 设置”按钮，可随时重新启用、关闭或填写 AI 配置。
+
+API Key 输入会自动清理首尾引号、`Authorization:` 和 `Bearer` 前缀。如果 Key 格式错误，配置窗口会保持打开并显示具体原因。服务端返回 Key 格式错误时，脚本会停止后续 AI 调用，用户可通过“AI 设置”重新填写，不会在后续题目中反复弹窗。
 
 AI 请求格式为 OpenAI 兼容的 Chat Completions 风格。接口地址需要指向实际可调用的完整 Chat Completions URL。
 
